@@ -12,7 +12,7 @@
   <meta name="apple-mobile-web-app-title" content="Guard Tour">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="manifest.json">
-  <link rel="icon" href="icon-192.png">
+  <link rel="icon" type="image/png" href="favicon.png">
   <link rel="apple-touch-icon" href="icon-192.png">
   <style>
     :root { --navy:#1e3a5f; --green:#15803d; --red:#b91c1c; --amber:#92400e; --bg:#f1f5f9; --muted:#475569; --line:#e2e8f0; }
@@ -232,7 +232,7 @@
       const m = (e && e.message) || String(e);
       if (m.includes('SESSION:')) { relogin(m.split('SESSION:')[1]); throw new Error(''); }
       if (m.includes('MUSTCHANGE:')) { showChange(); throw new Error(''); }
-      if (m.includes('CLOSED:')) { S.run = null; save(); toast(m.split('CLOSED:')[1]); loadRounds(); throw new Error(''); }
+      if (m.includes('CLOSED:')) { S.run = null; save(); toast(m.split('CLOSED:')[1]); loadRounds(); throw Object.assign(new Error(''), { closed: m.split('CLOSED:')[1] }); }
       throw new Error(m.replace(/^Exception:\s*/, ''));
     }
   }
@@ -372,7 +372,7 @@
   async function doSkip() {
     const v = $('mR').value.trim(); if (!v) return msg('mM', 'กรุณากรอกเหตุผล');
     busy($('mB'), true, 'กำลังส่งข้อมูล...');
-    await drain();
+    if (!(await drain())) { busy($('mB'), false); return msg('mM', NOSIG); }
     try {
       const r = await call('skipPoint', S.token, st.shiftDate, st.roundNo, st.next.id, v);
       if (!r.ok) { busy($('mB'), false); return msg('mM', r.msg); }
@@ -382,7 +382,7 @@
 
   async function askFinish() {
     openModal('<div class="spin">กำลังส่งข้อมูลและสรุป...</div>');
-    await drain();
+    if (!(await drain())) { $('sheet').innerHTML = '<h3>ยังจบรอบไม่ได้</h3><div class="err">' + esc(NOSIG) + '</div><button class="btn pri" onclick="closeModal();renderRun(st)">ตกลง</button>'; return; }
     try {
       st = await call('getRunState', S.token, st.shiftDate, st.roundNo);
       const miss = st.total - st.done;
@@ -653,8 +653,22 @@
     const names = [...new Set(o.map(x => x.byName))].join(', ');
     openModal('<h3>มีข้อมูลที่ยังไม่ได้ส่ง</h3><p>เครื่องนี้มีข้อมูลสแกนของ <b>' + esc(names) + '</b> ค้างอยู่ ' + o.length + ' รายการ</p><div class="err">ระบบจะไม่ส่งด้วยชื่อของคุณ ให้ ' + esc(names) + ' เข้าระบบในเครื่องนี้เพื่อส่งข้อมูล แล้วค่อยออกจากระบบ</div><button class="btn pri" onclick="closeModal()">ตกลง</button>');
   }
+  // เก็บรายการที่ส่งไม่สำเร็จไว้ในเครื่อง (ไม่เกิน 100 รายการล่าสุด) เป็นหลักฐาน ไม่ลบทิ้งเงียบๆ
+  function keepFailed(list, why) {
+    try { const f = JSON.parse(localStorage.getItem('gt3fail') || '[]').concat(list.map(x => Object.assign({}, x, { failMsg: why, failAt: Date.now() }))); localStorage.setItem('gt3fail', JSON.stringify(f.slice(-100))); }
+    catch (e) { try { localStorage.setItem('gt3fail', JSON.stringify(list.map(x => Object.assign({}, x, { photo: '' })).slice(-100))); } catch (x) { } }
+  }
   function enqueue(it) { it.qid = qid(it); Q = loadQ().filter(x => x.qid !== it.qid); Q.push(it); saveQ(); updQ(); pump(); }
-  function drain() { return new Promise(ok => { Q = loadQ(); if (!mine().length && !qBusy) return ok(); waiters.push(ok); pump(); }); }
+  // รอให้ส่งข้อมูลค้างหมด (ไม่เกิน ms) → true = ส่งหมดแล้ว, false = ยังส่งไม่ได้ (สัญญาณ)
+  function drain(ms) {
+    return new Promise(ok => {
+      Q = loadQ(); if (!mine().length && !qBusy) return ok(true);
+      const t = setTimeout(() => { waiters = waiters.filter(f => f !== done); ok(false); }, ms || 45000);
+      const done = () => { clearTimeout(t); ok(true); };
+      waiters.push(done); pump();
+    });
+  }
+  const NOSIG = 'ยังส่งข้อมูลที่ค้างไม่ได้ (สัญญาณอินเทอร์เน็ตอ่อน) ข้อมูลยังอยู่ในเครื่อง ไม่หาย ให้ย้ายไปจุดที่สัญญาณดีแล้วกดใหม่';
   async function pump() {
     if (qBusy || !S.token || !S.user) return;
     qBusy = true;
@@ -672,15 +686,18 @@
       let r;
       try { r = await call('submitScan', S.token, it); }
       catch (e) {
-        if (!e.message) return;                                   // ต้องเข้าระบบใหม่ ส่งต่อหลังเข้าระบบ
-        if (/network|http|timed? ?out|connection|เครือข่าย/i.test(e.message)) { setTimeout(pump, 5000); return; }  // สัญญาณหลุด ลองใหม่
-        r = { ok: false, msg: e.message };
+        if (e.closed) r = { ok: false, msg: e.closed + ' (ข้อมูลที่ค้างของรอบนี้บันทึกไม่ได้)' };   // รอบถูกปิดไปแล้ว: ทิ้งรายการของรอบนั้น ไม่ให้คิวค้างตลอดไป
+        else if (!e.message) return;                              // ต้องเข้าระบบใหม่ ส่งต่อหลังเข้าระบบ
+        else if (/network|http|timed? ?out|connection|เครือข่าย/i.test(e.message)) { setTimeout(pump, 5000); return; }  // สัญญาณหลุด ลองใหม่
+        else r = { ok: false, msg: e.message };
       }
       Q = loadQ().filter(x => x.qid !== it.qid); saveQ(); updQ();
       if (r.me && S.user && r.me.id === S.user.id) { S.user.name = r.me.name; save(); }
       if (!r.ok) {
         openModal('<h3>บันทึก ' + esc(it.cpId) + ' ไม่สำเร็จ</h3><div class="err">' + esc(r.msg) + '</div><p class="mu sm">กรุณาสแกนจุดนี้ใหม่</p><button class="btn pri" onclick="closeModal()">ตกลง</button>');
-        Q = loadQ().filter(x => !(x.shiftDate === it.shiftDate && x.roundNo === it.roundNo && (x.by || '') === (it.by || ''))); saveQ(); updQ();
+        const all = loadQ(), drop = x => x.shiftDate === it.shiftDate && x.roundNo === it.roundNo && (x.by || '') === (it.by || '');
+        keepFailed([it].concat(all.filter(drop)), r.msg);
+        Q = all.filter(x => !drop(x)); saveQ(); updQ();
         if (st && st.shiftDate === it.shiftDate && st.roundNo === it.roundNo) {
           try { st = await call('getRunState', S.token, it.shiftDate, it.roundNo); if (!$('vRun').classList.contains('hidden')) renderRun(st); } catch (e) {}
         }
